@@ -15,6 +15,11 @@ import (
 )
 
 func main() {
+	// Subcommands (the default, flag-only invocation runs the proxy)
+	if len(os.Args) > 1 && os.Args[1] == "transcript" {
+		os.Exit(runTranscriptCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	// Parse flags
 	configPath := flag.String("config", "config.yaml", "Path to configuration file")
 	validateOnly := flag.Bool("validate", false, "Validate configuration and exit")
@@ -57,6 +62,10 @@ func main() {
 		fmt.Printf("  Metrics:      %s\n", formatEnabled(cfg.Metrics.Enabled))
 		fmt.Printf("  Rate limit:   %s\n", formatEnabled(cfg.Server.RateLimit.Enabled))
 		fmt.Printf("  Load shedding: %s\n", formatEnabled(cfg.Server.LoadShedding.Enabled))
+		fmt.Printf("  Transcripts:  %s\n", formatEnabled(cfg.Transcripts.Enabled))
+		if cfg.Transcripts.Enabled {
+			fmt.Printf("                - Dir: %s\n", cfg.Transcripts.Dir)
+		}
 		os.Exit(0)
 	}
 

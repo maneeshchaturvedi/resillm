@@ -13,13 +13,14 @@ import (
 
 // Config represents the complete configuration for resillm
 type Config struct {
-	Server     ServerConfig              `yaml:"server"`
-	Providers  map[string]ProviderConfig `yaml:"providers"`
-	Models     map[string]ModelConfig    `yaml:"models"`
-	Resilience ResilienceConfig          `yaml:"resilience"`
-	Budget     BudgetConfig              `yaml:"budget"`
-	Metrics    MetricsConfig             `yaml:"metrics"`
-	Logging    LoggingConfig             `yaml:"logging"`
+	Server      ServerConfig              `yaml:"server"`
+	Providers   map[string]ProviderConfig `yaml:"providers"`
+	Models      map[string]ModelConfig    `yaml:"models"`
+	Resilience  ResilienceConfig          `yaml:"resilience"`
+	Budget      BudgetConfig              `yaml:"budget"`
+	Metrics     MetricsConfig             `yaml:"metrics"`
+	Logging     LoggingConfig             `yaml:"logging"`
+	Transcripts TranscriptsConfig         `yaml:"transcripts"`
 }
 
 // ServerConfig defines HTTP server settings
@@ -55,6 +56,11 @@ type ProviderConfig struct {
 	Timeout          time.Duration `yaml:"timeout"`            // Per-provider timeout (overrides global)
 	MaxTokensDefault int           `yaml:"max_tokens_default"` // Default max_tokens if not specified in request
 	StreamBufferSize int           `yaml:"stream_buffer_size"` // Buffer size for streaming channels (default: 32)
+
+	// PassthroughClientKey (anthropic only) lets the /v1/messages passthrough
+	// forward the client's own x-api-key / Authorization header upstream instead
+	// of the configured api_key. Default false: client credentials are dropped.
+	PassthroughClientKey bool `yaml:"passthrough_client_key"`
 }
 
 // ModelConfig defines routing and fallback for a model
@@ -128,6 +134,13 @@ type LoggingConfig struct {
 	Format       string `yaml:"format"`
 	LogRequests  bool   `yaml:"log_requests"`
 	LogResponses bool   `yaml:"log_responses"`
+}
+
+// TranscriptsConfig defines per-session request/response transcript recording
+type TranscriptsConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	Dir            string `yaml:"dir"`             // Directory for <session>.jsonl files (default: "transcripts")
+	DefaultSession string `yaml:"default_session"` // Session used when X-Resillm-Session is absent (default: "default")
 }
 
 // Load reads and parses a configuration file
@@ -254,6 +267,14 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Budget.ActionOnExceeded == "" {
 		cfg.Budget.ActionOnExceeded = "reject"
+	}
+
+	// Transcript defaults
+	if cfg.Transcripts.Dir == "" {
+		cfg.Transcripts.Dir = "transcripts"
+	}
+	if cfg.Transcripts.DefaultSession == "" {
+		cfg.Transcripts.DefaultSession = "default"
 	}
 
 	// Rate limit defaults (applied only when enabled)

@@ -26,6 +26,11 @@ providers:
     # base_url: "https://api.anthropic.com/v1"
     # max_tokens_default: 4096               # Default max_tokens if not in request
     # stream_buffer_size: 32                 # Buffer size for streaming (default: 32)
+    # /v1/messages passthrough (Claude Code): forward the client's own
+    # x-api-key / Authorization upstream instead of api_key. Off by default:
+    # client credentials are discarded and api_key is used. Enable only for a
+    # trusted shared proxy where each user brings their own key.
+    # passthrough_client_key: false
 
   # Azure OpenAI (optional)
   # azure-openai:
@@ -127,6 +132,16 @@ budget:
   max_cost_per_day: 500.00
   alert_threshold: 0.8 # Alert at 80%
   action_on_exceeded: "reject" # "reject" or "allow_with_warning"
+
+# Transcripts (optional): one JSON line per request on /v1/chat/completions,
+# /v1/completions, /v1/messages and /v1/messages/count_tokens, written to
+# <dir>/<session>.jsonl. The session comes from the X-Resillm-Session header,
+# then default_session. Headers are never recorded and API keys are redacted.
+# Export: resillm transcript export --dir ./transcripts --session SPC-03 --format md
+transcripts:
+  enabled: false
+  dir: ./transcripts
+  default_session: default
 
 # Metrics
 metrics:

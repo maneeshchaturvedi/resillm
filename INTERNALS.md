@@ -15,6 +15,8 @@ This document provides a comprehensive guide to the internal architecture, desig
 7. [Configuration System](#configuration-system)
 8. [Budget & Cost Tracking](#budget--cost-tracking)
 9. [Metrics & Observability](#metrics--observability)
+   - [Anthropic Messages Passthrough](#anthropic-messages-passthrough)
+   - [Transcripts](#transcripts)
 10. [Concurrency Model](#concurrency-model)
 11. [Security](#security)
 12. [Testing](#testing)
@@ -58,9 +60,13 @@ resillm is designed as a transparent proxy that sits between your application an
 ```
 resillm/
 ├── cmd/resillm/              # Application entry point
-│   └── main.go               # Bootstrap, signal handling, graceful shutdown
+│   ├── main.go               # Bootstrap, signal handling, graceful shutdown
+│   └── transcript.go         # "resillm transcript export" subcommand
 │
 ├── internal/                 # Core application packages
+│   ├── anthropic/            # Messages API wire helpers (SSE reader, stream assembler, usage)
+│   │   └── anthropic.go
+│   │
 │   ├── budget/               # Cost tracking and enforcement
 │   │   └── tracker.go        # Rolling window budget tracker
 │   │
@@ -77,6 +83,7 @@ resillm/
 │   ├── providers/            # LLM provider integration
 │   │   ├── provider.go       # Provider interface and registry
 │   │   ├── goopenai.go       # Unified go-openai based provider
+│   │   ├── anthropic_passthrough.go # Byte-for-byte Messages API client
 │   │   └── semaphore.go      # Per-provider concurrency control
 │   │
 │   ├── resilience/           # Fault tolerance patterns
@@ -89,8 +96,15 @@ resillm/
 │   ├── server/               # HTTP server
 │   │   ├── server.go         # Server setup and middleware
 │   │   ├── handlers.go       # Request handlers
+│   │   ├── messages.go       # /v1/messages passthrough handlers
+│   │   ├── transcript.go     # Transcript capture middleware
 │   │   ├── ratelimit.go      # Sharded rate limiter
 │   │   └── loadshed.go       # Load shedding
+│   │
+│   ├── transcript/           # Session transcripts
+│   │   ├── transcript.go     # Entry, Record, single-goroutine JSONL writer, redaction
+│   │   ├── assemble.go       # SSE -> final message (Anthropic and OpenAI)
+│   │   └── export.go         # jsonl / markdown export
 │   │
 │   └── types/                # Shared types
 │       └── types.go          # ExecutionMeta, ErrorResponse
@@ -147,6 +161,8 @@ type Server struct {
 | `/v1/chat/completions` | POST   | Chat completion (streaming and non-streaming) |
 | `/v1/completions`      | POST   | Legacy completions (not implemented)          |
 | `/v1/embeddings`       | POST   | Embeddings (not implemented)                  |
+| `/v1/messages`         | POST   | Anthropic Messages API passthrough            |
+| `/v1/messages/count_tokens` | POST | Anthropic token counting passthrough    |
 | `/health`              | GET    | Health check                                  |
 | `/v1/providers`        | GET    | Provider status                               |
 | `/v1/budget`           | GET    | Budget status                                 |
@@ -940,6 +956,107 @@ All logs are structured JSON (configurable to text):
   "message": "Request completed"
 }
 ```
+
+---
+
+## Anthropic Messages Passthrough
+
+`POST /v1/messages` and `POST /v1/messages/count_tokens` exist so that clients
+which speak the Anthropic API natively (Claude Code, via `ANTHROPIC_BASE_URL`)
+can use resillm. Unlike `/v1/chat/completions`, these endpoints bypass the
+router and the go-openai provider completely:
+
+```
+client ──▶ handleAnthropicPassthrough (server/messages.go)
+             │ read body (32MB cap), peek model/stream (body is NOT re-encoded)
+             │ budget.Check  ──▶ 429 rate_limit_error + x-should-retry:false
+             │ cb.Allow      ──▶ 503 overloaded_error
+             ▼
+           Retrier.ExecuteWithResult(AnthropicPassthrough.Do)   (providers/anthropic_passthrough.go)
+             │ POST <base_url>/messages with the original bytes
+             │ forwards anthropic-version, anthropic-beta, content-type, accept, user-agent
+             │ auth: configured api_key, or the client's key if passthrough_client_key
+             │ returns on response headers; non-2xx -> *PassthroughError (body kept)
+             ▼
+           2xx JSON  ──▶ copy body, anthropic.ParseUsage
+           2xx SSE   ──▶ SSEReader.Next -> write ev.Raw -> Flush (per event)
+                          StreamAssembler.Feed tracks usage
+             ▼
+           pricing.CalculateWithCache -> budget.Record, metrics.RecordSuccess
+```
+
+**Design rules**
+
+- **Byte-for-byte.** The request body is forwarded as read. Responses are
+  relayed unchanged, and SSE events are written with their original framing
+  (`Event.Raw`).
+- **Retry only before the first byte.** `Do` returns once response headers
+  arrive, so retries cover connection errors and non-2xx statuses only.
+  `PassthroughError.IsRetryable` honours upstream `x-should-retry`, then 529,
+  then `resilience.retry.retryable_errors`. Once streaming starts, a failure
+  ends the stream with a synthetic `event: error` (`api_error`); it is never
+  retried.
+- **No fallbacks.** The format is Anthropic-specific. An open circuit returns
+  503 `overloaded_error`, and the SDK's own retry logic takes over.
+- **Circuit accounting.** Only 5xx responses and transport errors call
+  `RecordFailure`. Client-caused 4xx (including a per-key 429) count as
+  success, so one user cannot open the breaker for everyone. Client
+  disconnects count as neither.
+- **Timeouts.** The passthrough client has no overall `http.Client.Timeout`
+  (it would cut off long streams). `resilience.timeout.connect` bounds dialing
+  and the provider `timeout` (else `resilience.timeout.request`) bounds time to
+  response headers. For SSE the handler clears the server `WriteTimeout` with
+  `http.ResponseController`. That is why `responseWriter` and `captureWriter`
+  implement `Unwrap()`.
+- **Disconnects.** The upstream request uses `r.Context()`. A failed client
+  write, or a cancelled context, ends the loop, and `resp.Body.Close()` tears
+  down the upstream request.
+- **Cost.** `usage` comes from the JSON body or from
+  `message_start`/`message_delta` (`message_delta` usage is cumulative and
+  overrides). `CalculateWithCache` bills `input_tokens` at the input rate,
+  cache writes at 1.25x, and cache reads at 0.1x or the model's listed
+  cache-read price. Unknown model ids fall back to the longest `-`-delimited
+  known prefix (so date-suffixed ids work), then to default pricing.
+  `count_tokens` is never billed and skips the budget check.
+
+## Transcripts
+
+Enabled by `transcripts.enabled`. `transcriptMiddleware` (server/transcript.go)
+wraps `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and
+`/v1/messages/count_tokens`:
+
+1. It fixes `X-Request-ID` (generating one if absent) so the handler and the
+   transcript agree, and resolves the session (`X-Resillm-Session` header,
+   then `default_session`, then `default`), sanitised by
+   `transcript.SanitizeSession`.
+2. It tees the request body and wraps the writer in `captureWriter` (status
+   plus body, passing `Flush`/`Unwrap` through). It puts a
+   `*transcript.Record` in the context, and handlers fill in provider, actual
+   model, cost and retries.
+3. After the handler returns, it enqueues a `transcript.Pending`. No parsing
+   happens on the response path.
+
+`transcript.Writer` owns a single goroutine that builds each `Entry`
+(`BuildResponse` assembles Anthropic SSE into the final message: text deltas
+concatenated, `input_json_delta` joined and parsed, thinking/signature, final
+usage; OpenAI SSE into a `chat.completion` with content and tool-call
+arguments concatenated). It then redacts, and appends one line with a single
+`Write` to `<dir>/<session>.jsonl` (`O_APPEND`, `0600`). A single writer per
+process means lines never interleave. `Close()` drains the queue; `Server.Run`
+calls it after `http.Server.Shutdown` has waited for in-flight handlers.
+
+Redaction: literal configured provider keys and the admin key, plus the
+`sk-...` / `sk-ant-...` patterns. Headers are never captured. Known
+limitations: the config is read at startup (no hot reload), and with several
+resillm processes sharing one directory, whole-line atomicity relies on
+`O_APPEND`.
+
+`resillm transcript export --dir D --session S --format jsonl|md` reads
+`D/<sanitised S>.jsonl`. The `md` renderer (transcript/export.go) prints
+totals, then one turn per non-`count_tokens` request: the newest user message
+(text, tool results, attachments; `<system-reminder>` collapsed) and the
+assistant reply (text, `[thinking: N chars]`, tool calls truncated to 300
+characters).
 
 ---
 

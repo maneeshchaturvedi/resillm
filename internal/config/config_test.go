@@ -425,3 +425,38 @@ func contains(s, substr string) bool {
 	}
 	return false
 }
+
+func TestLoad_TranscriptsAndPassthrough(t *testing.T) {
+	configContent := `
+providers:
+  anthropic:
+    api_key: "test-key"
+    passthrough_client_key: true
+
+models:
+  default:
+    primary:
+      provider: anthropic
+      model: claude-opus-5-5
+
+transcripts:
+  enabled: true
+`
+	loaded, err := Load(createTempConfig(t, configContent))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !loaded.Transcripts.Enabled {
+		t.Error("expected transcripts enabled")
+	}
+	if loaded.Transcripts.Dir != "transcripts" {
+		t.Errorf("expected default dir 'transcripts', got %q", loaded.Transcripts.Dir)
+	}
+	if loaded.Transcripts.DefaultSession != "default" {
+		t.Errorf("expected default session 'default', got %q", loaded.Transcripts.DefaultSession)
+	}
+	if !loaded.Providers["anthropic"].PassthroughClientKey {
+		t.Error("expected passthrough_client_key true")
+	}
+}

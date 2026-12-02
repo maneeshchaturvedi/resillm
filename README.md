@@ -277,6 +277,96 @@ for await (const chunk of stream) {
 }
 ```
 
+
+### 4. Using with Claude Code
+
+resillm exposes the Anthropic Messages API (`POST /v1/messages` and
+`POST /v1/messages/count_tokens`) as a **passthrough**, so Claude Code can be
+pointed straight at it. Request bodies are forwarded byte-for-byte, and
+streaming events are relayed as they arrive.
+
+**1. Configure resillm** with your own Anthropic key and turn on transcripts:
+
+```yaml
+providers:
+  anthropic:
+    api_key: ${ANTHROPIC_API_KEY}   # your own key; lives only in resillm's config/env
+
+transcripts:
+  enabled: true
+  dir: ./transcripts               # one <session>.jsonl per session
+  default_session: default
+```
+
+(`models:` still needs at least one entry for config validation; the
+passthrough itself does not use model routing.)
+
+**2. Start resillm and launch Claude Code against it:**
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...        # read by resillm via ${ANTHROPIC_API_KEY}
+./bin/resillm --config config.yaml &
+
+# In the shell where you run Claude Code (use a separate shell, or unset
+# ANTHROPIC_API_KEY there, so Claude Code does not also hold the real key):
+ANTHROPIC_BASE_URL=http://localhost:8080 \
+ANTHROPIC_AUTH_TOKEN=resillm \
+ANTHROPIC_CUSTOM_HEADERS="X-Resillm-Session: SPC-03" \
+claude
+```
+
+- `ANTHROPIC_BASE_URL`: no `/v1` suffix. Claude Code appends `/v1/messages`.
+- `ANTHROPIC_AUTH_TOKEN`: Claude Code sends this as `Authorization: Bearer <value>`.
+  With the default config resillm **drops** whatever the client sends and uses
+  its configured `api_key`, so any placeholder works and the real key never
+  needs to be in Claude Code's environment.
+- `ANTHROPIC_CUSTOM_HEADERS`: `Name: Value` format, newline-separated for more
+  than one header (needs Claude Code v2.1.227 or later). `X-Resillm-Session`
+  chooses the transcript file. Without it, `transcripts.default_session` is
+  used, and then `default`. Session ids are sanitised to `[A-Za-z0-9._-]`, at
+  most 64 characters, with no leading dot.
+
+**Shared proxy, per-user keys (optional).** If one resillm instance serves
+several people who each bring their own key, set
+`providers.anthropic.passthrough_client_key: true`. resillm then forwards the
+client's `x-api-key` (from `ANTHROPIC_API_KEY`) or `Authorization` header
+upstream. A bearer token that is an API key (`sk-ant-api...`) is sent as
+`x-api-key`; anything else is forwarded as `Authorization`. The configured key
+is used only when the client sends neither. This is off by default because it
+makes resillm a credential relay. Only enable it on a trusted network.
+
+**3. Submit the transcript:**
+
+```bash
+./bin/resillm transcript export --dir ./transcripts --session SPC-03 --format md > SPC-03.md
+./bin/resillm transcript export --dir ./transcripts --session SPC-03              # raw JSONL
+```
+
+The Markdown export shows each turn (the newest user prompt or tool results,
+then the assistant's text and summarised tool calls), plus request counts,
+token totals, cost, errors and retries. Claude Code's `<system-reminder>`
+blocks are collapsed. `count_tokens` calls are counted in the totals but are
+not shown as turns.
+
+**What resillm applies to `/v1/messages`:**
+
+| Behaviour | Passthrough rule |
+|-----------|------------------|
+| Retries | Exponential backoff on connection errors, the configured `retryable_errors` and `529 overloaded`, honouring upstream `x-should-retry`. **Only before the first byte reaches the client.** A stream that breaks midway is never retried; resillm appends an Anthropic `error` event instead. |
+| Circuit breaker | The `anthropic` provider's breaker. Only 5xx and network failures count against it (one user's 400 or 429 does not open it for everyone). |
+| Fallbacks | **None.** The request format is Anthropic-specific, so there is nothing to translate it into. |
+| Budget | Checked before the request. Cost comes from `usage` (non-streaming body, or `message_start`/`message_delta` when streaming), including cache writes (1.25x input) and cache reads (0.1x input, or the model's listed price). |
+| Errors | Upstream errors are returned verbatim. Errors that resillm itself raises are Anthropic-shaped, e.g. `{"type":"error","error":{"type":"rate_limit_error","message":"resillm: Hourly budget exceeded"}}` (429, with `x-should-retry: false` so the SDK does not loop). An open circuit returns 503 `overloaded_error`. |
+
+**Transcripts** are written for `/v1/chat/completions`, `/v1/completions`,
+`/v1/messages` and `/v1/messages/count_tokens`. Each line holds the timestamp,
+request id, endpoint, model, full request body, full response (a streamed
+response is stored as the assembled final message), status, latency, cost,
+retries and usage. Headers are never recorded. Configured API keys and
+anything shaped like an `sk-...` / `sk-ant-...` key are redacted. Files are
+created with mode `0600`. Because every Claude Code request carries the whole
+conversation, a session file grows roughly quadratically with session length.
+
 ---
 
 ## Configuration Reference
@@ -347,6 +437,7 @@ providers:
 
   anthropic:
     api_key: ${ANTHROPIC_API_KEY}
+    # passthrough_client_key: false  # /v1/messages: forward the client's own key (default: use api_key)
 
   azure-openai:
     api_key: ${AZURE_OPENAI_API_KEY}
@@ -416,6 +507,18 @@ budget:
   action_on_exceeded: reject  # or "allow_with_warning"
 ```
 
+### Transcripts
+
+```yaml
+transcripts:
+  enabled: true
+  dir: ./transcripts         # default "transcripts"
+  default_session: default   # used when X-Resillm-Session is absent
+```
+
+Changes to `transcripts` take effect on restart (not hot-reloaded). Export with
+`resillm transcript export --dir <dir> --session <s> [--format jsonl|md]`.
+
 ---
 
 ## API Endpoints
@@ -424,6 +527,8 @@ budget:
 |----------|--------|-------------|
 | `/v1/chat/completions` | POST | OpenAI-compatible chat API |
 | `/v1/chat/completions` | POST (stream) | Streaming chat completions |
+| `/v1/messages` | POST | Anthropic Messages API passthrough (streaming and non-streaming, no fallbacks) |
+| `/v1/messages/count_tokens` | POST | Anthropic token counting passthrough (not billed) |
 | `/health` | GET | Health check |
 | `/v1/providers` | GET | Provider status & circuit states |
 | `/v1/budget` | GET | Current budget usage |

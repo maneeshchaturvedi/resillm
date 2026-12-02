@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/resillm/resillm/internal/transcript"
 	"github.com/resillm/resillm/internal/types"
 	"github.com/rs/zerolog/log"
 	openai "github.com/sashabaranov/go-openai"
@@ -120,6 +121,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.budget.Record(meta.Cost)
 	}
 
+	if rec := transcript.FromContext(ctx); rec != nil {
+		rec.Provider = meta.Provider
+		rec.ActualModel = meta.ActualModel
+		rec.Cost = meta.Cost
+		rec.Retries = meta.Retries
+	}
+
 	// Audit logging
 	log.Info().
 		Str("request_id", requestID).
@@ -206,6 +214,12 @@ func (s *Server) handleStreamingChat(w http.ResponseWriter, r *http.Request, req
 			streamResult.Sem.Release()
 		}
 	}()
+
+	if rec := transcript.FromContext(ctx); rec != nil {
+		rec.Provider = meta.Provider
+		rec.ActualModel = meta.ActualModel
+		rec.Retries = meta.Retries
+	}
 
 	// Set provider header after we know which one was used
 	w.Header().Set("X-Resillm-Provider", meta.Provider)

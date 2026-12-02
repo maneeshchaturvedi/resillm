@@ -15,6 +15,7 @@ import (
 	"github.com/resillm/resillm/internal/providers"
 	"github.com/resillm/resillm/internal/resilience"
 	"github.com/resillm/resillm/internal/router"
+	"github.com/resillm/resillm/internal/transcript"
 	"github.com/rs/zerolog/log"
 )
 
@@ -38,6 +39,13 @@ type Server struct {
 	mu               sync.RWMutex
 	circuitBreakers  map[string]*resilience.CircuitBreaker
 	providerRegistry *providers.Registry
+
+	// Anthropic Messages API passthrough (nil if no anthropic provider)
+	anthropic *providers.AnthropicPassthrough
+
+	// Transcript recording (nil if disabled)
+	transcripts              *transcript.Writer
+	transcriptDefaultSession string
 }
 
 // New creates a new server instance
@@ -117,10 +125,34 @@ func NewWithPath(cfg *config.Config, configPath string) (*Server, error) {
 		loadShedder:      loadShedder,
 	}
 
+	// Anthropic Messages API passthrough (used by Claude Code via ANTHROPIC_BASE_URL)
+	if anthropicCfg, ok := cfg.Providers[anthropicProvider]; ok {
+		s.anthropic = providers.NewAnthropicPassthrough(anthropicCfg, cfg.Resilience.Timeout, cfg.Resilience.Retry.RetryableErrors)
+	}
+
+	// Transcripts: one JSONL file per session
+	if cfg.Transcripts.Enabled {
+		secrets := []string{cfg.Server.AdminAPIKey}
+		for _, p := range cfg.Providers {
+			secrets = append(secrets, p.APIKey)
+		}
+		tw, err := transcript.NewWriter(cfg.Transcripts.Dir, secrets)
+		if err != nil {
+			return nil, fmt.Errorf("initializing transcripts: %w", err)
+		}
+		s.transcripts = tw
+		s.transcriptDefaultSession = cfg.Transcripts.DefaultSession
+		log.Info().Str("dir", cfg.Transcripts.Dir).Msg("Transcript recording enabled")
+	}
+
 	// OpenAI-compatible endpoints
-	mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
-	mux.HandleFunc("POST /v1/completions", s.handleCompletions)
+	mux.HandleFunc("POST /v1/chat/completions", s.transcriptMiddleware(transcript.EndpointChatCompletions, s.handleChatCompletions))
+	mux.HandleFunc("POST /v1/completions", s.transcriptMiddleware(transcript.EndpointCompletions, s.handleCompletions))
 	mux.HandleFunc("POST /v1/embeddings", s.handleEmbeddings)
+
+	// Anthropic-native endpoints (passthrough, no provider fallback)
+	mux.HandleFunc("POST /v1/messages", s.transcriptMiddleware(transcript.EndpointMessages, s.handleMessages))
+	mux.HandleFunc("POST /v1/messages/count_tokens", s.transcriptMiddleware(transcript.EndpointCountTokens, s.handleCountTokens))
 
 	// Health and status endpoints
 	mux.HandleFunc("GET /health", s.handleHealth)
@@ -268,6 +300,9 @@ func (s *Server) Run(ctx context.Context) error {
 		defer s.rateLimiter.Stop()
 	}
 
+	// Flush queued transcript lines after in-flight requests finish
+	defer s.closeTranscripts()
+
 	// Start metrics server if enabled
 	if s.cfg.Metrics.Enabled && s.cfg.Metrics.Prometheus.Enabled {
 		go s.runMetricsServer()
@@ -292,6 +327,16 @@ func (s *Server) Run(ctx context.Context) error {
 		return s.httpServer.Shutdown(shutdownCtx)
 	case err := <-errChan:
 		return err
+	}
+}
+
+// closeTranscripts drains and closes the transcript writer
+func (s *Server) closeTranscripts() {
+	if s.transcripts == nil {
+		return
+	}
+	if err := s.transcripts.Close(); err != nil {
+		log.Error().Err(err).Msg("Failed to close transcripts")
 	}
 }
 
@@ -357,6 +402,11 @@ func (rw *responseWriter) Flush() {
 	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
 }
 
 // securityHeadersMiddleware adds security headers to all responses
